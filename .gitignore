@@ -1,0 +1,20 @@
+# macOS 系统文件
+.DS_Store
+
+# Python 缓存/编译文件
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# 虚拟环境（包含.venv/venv/env，覆盖你的场景）
+.venv/
+venv/
+env/
+
+# 日志/临时文件
+*.log
+*.tmp
+
+# 可选：忽略大型mat数据文件（如需追踪则注释掉这行）
+# ssmodel_vv_discont.mat
