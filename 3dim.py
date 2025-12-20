@@ -19,6 +19,10 @@ import os
 os.environ['KMP_DUPLICATE_LIB_OK']='True'
 
 
+save_dir = r'./PPO_FIGS'
+os.makedirs(save_dir, exist_ok=True)
+
+
 def orthogonal_init(layer, gain=1.0):
     nn.init.orthogonal_(layer.weight, gain=gain)
     nn.init.constant_(layer.bias, 0)
@@ -146,7 +150,7 @@ class PPOAgent:
         with torch.no_grad():
             vs = self.critic(s)
             vs_ = self.critic(s_)
-            deltas = r + self.gamma * (1.0) * vs_ - vs
+            deltas = r + self.gamma * (1.0 - done) * vs_ - vs
             for delta, d in zip(reversed(deltas.flatten().numpy()), reversed(done.flatten().numpy())):
                 gae = delta + self.gamma * 0.95 * gae * (1.0 - d)
                 adv.insert(0, gae)
@@ -157,7 +161,7 @@ class PPOAgent:
         for _ in range(self.K_epochs):
             mu, std = self.actor(s)
             dist = torch.distributions.Normal(mu, std)
-            new_log_probs = dist.log_prob(a).sum(axis=-1, keepdim=True)
+            new_log_probs = dist.log_prob(a).sum(dim=-1, keepdim=True)
             
             ratio = torch.exp(new_log_probs - a_logprob)
             surr1 = ratio * adv
@@ -201,7 +205,7 @@ class ReplayBuffer:
     def __init__(self, batch_size,state_dim,action_dim):
         self.s = np.zeros((batch_size, state_dim))
         self.a = np.zeros((batch_size, action_dim))
-        self.a_logprob = np.zeros((batch_size, action_dim))
+        self.a_logprob = np.zeros((batch_size, 1))
         self.r = np.zeros((batch_size, 1))
         self.s_ = np.zeros((batch_size, state_dim))
         self.done = np.zeros((batch_size, 1))
@@ -210,7 +214,7 @@ class ReplayBuffer:
     def store(self, s, a, a_logprob, r, s_, done):
         self.s[self.count] = s
         self.a[self.count] = a
-        self.a_logprob[self.count] = a_logprob
+        self.a_logprob[self.count][0] = a_logprob
         self.r[self.count] = r
         self.s_[self.count] = s_
         self.done[self.count] = done
@@ -289,7 +293,9 @@ def plot_training_details(agent, episodes):
     plt.ylabel('Gradient Norm')
     plt.legend()
     plt.tight_layout()
-    plt.show()      
+
+    plt.savefig(os.path.join(save_dir, f'training_details_episode_{episodes}.png'))
+    plt.close()      
 
 
 
@@ -326,6 +332,7 @@ replay_buffer = ReplayBuffer(buffer,state_dim,action_dim)
 
 
 treward = []
+done_history = []
 for episode in range(max_episodes):
     temp,obs = env.reset()     #temp(171,1) obs(1,12)
     episode_reward = 0
@@ -334,6 +341,7 @@ for episode in range(max_episodes):
     plot_output = [[],[],[]]
     plot_target = [[],[],[]]
     obs = obs[:, :3] 
+    obs = np.reshape(obs, (3,))
     update_freq = 20
     if episode % update_freq == 0:
         random_groups = []
@@ -343,13 +351,27 @@ for episode in range(max_episodes):
             random_groups.append((first_part, second_part))
         #steps_num = random.randint(1, 8) 
         #goal = random.randint(1, 3) 
+
+    err_abs_norm_sum = 0.0
+    err_abs_norm_max = 0.0
+    sat_sum = 0.0
+    sat_count = 0
         
     while step < 1000:
          
         step += 1
         #obs = state_norm(obs)
+
+        obs_raw = obs.copy()
         obs = obs / 1000
+        
+        err_abs_norm_sum += float(np.mean(np.abs(obs)))
+        err_abs_norm_max = max(err_abs_norm_max, float(np.max(np.abs(obs))))
+        
         action, log_prob = agent.select_action(obs)
+
+        sat_sum += float(np.mean(np.abs(action) > 0.95))
+        sat_count += 1
         
         #if step ==  1:
         #    prev_action = 0
@@ -371,7 +393,7 @@ for episode in range(max_episodes):
         
         load = next_obs.tolist()
         for xx in range(len(load)):
-            plot_output[xx].append(temp[xx][0])
+            plot_output[xx].append(next_obs[xx][0])
         
         for j in range(len(next_obs)):
             if abs(next_obs[j][0]) > 1000:
@@ -408,8 +430,17 @@ for episode in range(max_episodes):
         temp = next_temp
         
     treward.append(episode_reward)
+    done_history.append(1 if done else 0)
+    recent = done_history[-100:]
+    done_rate = sum(recent) / max(1, len(recent))
+
+    mean_abs_err_norm = err_abs_norm_sum / max(1, sat_count)
+    sat_frac = sat_sum / max(1, sat_count)
+    with torch.no_grad():
+        std_mean = float(torch.exp(agent.actor.log_std).mean().item())
+
     if episode % 1 == 0:
-        print(f'Episode {episode}, {step},Reward: {episode_reward}')
+        print(f'Episode {episode}, {step},Reward: {episode_reward}, mean_abs_err_norm={mean_abs_err_norm:.3f}, max_abs_err_norm={err_abs_norm_max:.3f}, sat_frac={sat_frac:.3f}, std_mean={std_mean:.3f}, done_rate(100)={done_rate:.2f}')
     if episode % update_freq == 0:
         #print(f'Episode {episode}, Reward: {episode_reward}')
         plot_training_details(agent, episode)   
@@ -430,8 +461,9 @@ for episode in range(max_episodes):
     plt.xlabel('$Steps$')
     plt.ylabel('$PF coil current [A]$')
     plt.title(f'Episode {episode} Output')
-    
-    plt.show()
+
+    plt.savefig(os.path.join(save_dir, f'episode_{episode}_output.png'))
+    plt.close()
     
     if episode == 5000:
         break
@@ -441,12 +473,5 @@ plt.figure(dpi = 300)
 plt.plot(treward)
 plt.xlabel('Episode')
 plt.ylabel('Total Reward')
-plt.savefig('PPO.jpg')
-plt.show()
-
-
-
-
-
-
-
+plt.savefig(os.path.join(save_dir, 'PPO.jpg'))
+plt.close()
