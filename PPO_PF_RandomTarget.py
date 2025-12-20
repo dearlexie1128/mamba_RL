@@ -202,7 +202,8 @@ class ReplayBuffer: #存储轨迹？？
     def __init__(self, batch_size,state_dim,action_dim):
         self.s = np.zeros((batch_size, state_dim))
         self.a = np.zeros((batch_size, action_dim))
-        self.a_logprob = np.zeros((batch_size, action_dim))
+        #self.a_logprob = np.zeros((batch_size, action_dim))
+        self.a_logprob = np.zeros((batch_size, 1))
         self.r = np.zeros((batch_size, 1))
         self.s_ = np.zeros((batch_size, state_dim))
         self.done = np.zeros((batch_size, 1))
@@ -371,6 +372,8 @@ if action_dim > 6:
 else:
     t = 400
     K_gain = [t,t,t,t,t,t,t,t,t,t,t,t]
+S_err = np.ones(action_dim, dtype=np.float32) * donegoal        # 误差归一化尺度
+A_act = np.array(K_gain[:action_dim], dtype=np.float32)         # 动作物理尺度（每路不同）
 
 for episode in range(max_episodes):
     

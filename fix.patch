@@ -1,0 +1,162 @@
+*** a/your_script.py
+--- b/your_script_fixed.py
+***************
+*** 1,10 ****
+  # -*- coding: utf-8 -*-
+  """
+  Created on Wed Sep 11 10:06:31 2024
+  
+  @author: why
+  """
+--- 1,10 ----
+  # -*- coding: utf-8 -*-
+  """
+  Created on Wed Sep 11 10:06:31 2024
+  
+  @author: why
+  """
+***************
+*** 134,155 ****
+  class ReplayBuffer: #存储轨迹？？
+      def __init__(self, batch_size,state_dim,action_dim):
+          self.s = np.zeros((batch_size, state_dim))
+          self.a = np.zeros((batch_size, action_dim))
+-         self.a_logprob = np.zeros((batch_size, action_dim))
++         # PPO里通常存“整条动作向量的log_prob求和后的标量”，形状应为 (batch, 1)
++         self.a_logprob = np.zeros((batch_size, 1))
+          self.r = np.zeros((batch_size, 1))
+          self.s_ = np.zeros((batch_size, state_dim))
+          self.done = np.zeros((batch_size, 1))
+          self.count = 0
+  
+      def store(self, s, a, a_logprob, r, s_, done):
+          self.s[self.count] = s
+          self.a[self.count] = a
+-         self.a_logprob[self.count] = a_logprob
++         # a_logprob 是标量，放到 (1,) 或 (1,1) 都行，这里统一为 (1,)
++         self.a_logprob[self.count] = np.array([a_logprob], dtype=np.float32)
+          self.r[self.count] = r
+          self.s_[self.count] = s_
+          self.done[self.count] = done
+          self.count += 1
+***************
+*** 78,132 ****
+  class PPOAgent:
+      def __init__(self, state_dim, action_dim, lr=1e-4, gamma=0.99, clip_epsilon=0.2): ##clip_epsilon，新旧策略之间允许的“偏离程度”
+          self.actor = Actor(state_dim, action_dim)
+          self.critic = Critic(state_dim)
+@@
+      def update(self, replay_buffer, ep):
+          s, a, a_logprob, r, s_, done = replay_buffer.numpy_to_tensor()
+          adv = []
+          gae = 0
+          with torch.no_grad():
+              vs = self.critic(s)
+              vs_ = self.critic(s_)
+-             deltas = r + self.gamma * (1.0) * vs_ - vs
++             # 终止状态不要bootstrap
++             deltas = r + self.gamma * (1.0 - done) * vs_ - vs
+              for delta, d in zip(reversed(deltas.flatten().numpy()), reversed(done.flatten().numpy())):
+                  gae = delta + self.gamma * 0.95 * gae * (1.0 - d)
+                  adv.insert(0, gae)
+              adv = torch.tensor(adv, dtype=torch.float).view(-1, 1)
+              v_target = adv + vs
+              adv = (adv - adv.mean()) / (adv.std() + 1e-8)  # 注意这里的修改
+  
+          for _ in range(self.K_epochs):
+              mu, std = self.actor(s)
+              dist = torch.distributions.Normal(mu, std)
+-             new_log_probs = dist.log_prob(a).sum(axis=-1, keepdim=True)
++             new_log_probs = dist.log_prob(a).sum(dim=-1, keepdim=True)
+              
+              ratio = torch.exp(new_log_probs - a_logprob)
+              surr1 = ratio * adv
+              surr2 = torch.clamp(ratio, 1 - self.clip_epsilon, 1 + self.clip_epsilon) * adv
+              
+              dist_entropy = dist.entropy().sum(1, keepdim=True)
+              actor_loss = -torch.min(surr1, surr2) - self.entropy_coef * dist_entropy
+***************
+*** 214,233 ****
+  #生成目标轨迹，为每个 PF 线圈生成一条“前 transition 步为 0，后面为随机频率的 sin+cos”目标曲线。幅值缩放到 [min_val, max_val]，这里是 [-300, 300]。
+  def generate_sin_cos_wave(max_steps, transition=100, max_val=300, min_val=-300):
+@@
+      full_wave = np.concatenate((np.zeros(transition), scaled_wave))
+      return full_wave
+  
+- def compute_reward(step,output,random_groups):  
+-     output = next_obs
+-     reward = 0
+-     for index in range(action_dim):
+-             reward += -abs(output[index][0] - random_groups[index][step])
+-     if reward > -10*action_dim:
+-         reward = reward + 1000
+-     return reward/1000
++ def compute_reward(step, output, random_groups, action_dim):
++     """
++     output: 形状期望为 (action_dim, 1) 或 (action_dim,)
++     random_groups[i][step] 是标量目标
++     """
++     output = np.array(output).reshape(action_dim, -1)
++     reward = 0.0
++     for i in range(action_dim):
++         reward += -abs(output[i][0] - random_groups[i][step])
++     if reward > -10 * action_dim:
++         reward += 1000.0
++     return reward / 1000.0
+***************
+*** 257,279 ****
+  for episode in range(max_episodes):
+      
+      temp,obs = env.reset()     #temp(171,1) obs(1,12)
+      episode_reward = 0
+      done = False
+      step = 0
+@@
+-     obs = obs[:, :action_dim] 
++     # 观测统一成 (action_dim,) 的一维向量，喂给Actor更稳定
++     obs = np.array(obs).reshape(-1)[:action_dim]
+      if episode % Target_update == 0:
+-         random_groups = []
+-         for _ in range(action_dim):
+-            random_groups = [generate_sin_cos_wave(max_steps) for _ in range(action_dim)]
++         random_groups = [generate_sin_cos_wave(max_steps) for _ in range(action_dim)]
+      
+      while step < max_steps:
+           
+-         obs = obs / donegoal
++         obs = obs / donegoal
+          action, log_prob, action_withNONOISE = agent.select_action(obs,episode)
+          
+          act = action
+***************
+*** 305,334 ****
+-         next_obs = next_obs[:action_dim]
++         # next_obs 从模型出来一般是 (12,1)，截取前 action_dim 路
++         next_obs = np.array(next_obs)[:action_dim]
+          reward = 0
+-         reward = compute_reward(step,next_obs,random_groups)
++         reward = compute_reward(step, next_obs, random_groups, action_dim)
+          episode_reward += reward
+          
+          load = next_obs.tolist()
+          for xx in range(len(load)):
+-             plot_output[xx].append(temp[xx][0])
++             # 画输出（PF电流），不要画内部状态temp
++             plot_output[xx].append(next_obs[xx][0] if np.ndim(next_obs[xx]) > 0 else next_obs[xx])
+          load = gain_withNONOISE.tolist()
+          for xx in range(action_dim):
+              plot_actionNONOISE[xx].append(load[xx][0])
+@@
+-         BUFFER_next_obs = np.reshape(next_obs.copy(), (action_dim,))
++         BUFFER_next_obs = np.array(next_obs).reshape(-1)[:action_dim].copy()
+          
+          for index in range(action_dim):
+              BUFFER_next_obs[index] = (BUFFER_next_obs[index] - random_groups[index][step])/donegoal
+          
+          replay_buffer.store(BUFFER_obs, BUFFER_action, log_prob, reward, BUFFER_next_obs, done)
+@@
+-         obs = np.reshape(next_obs, (action_dim,))
++         obs = np.array(next_obs).reshape(-1)[:action_dim]
+  
+          for index in range(action_dim):
+              obs[index] = obs[index] - random_groups[index][step]
