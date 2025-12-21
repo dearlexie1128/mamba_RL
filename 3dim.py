@@ -23,6 +23,10 @@ save_dir = r'./PPO_FIGS'
 os.makedirs(save_dir, exist_ok=True)
 
 
+ACT_SCALE = 200   # 原来是 400，先降下来避免100% done
+OBS_SCALE = 1000  # 先不动，你的 log 显示这个尺度是合理的
+
+
 def orthogonal_init(layer, gain=1.0):
     nn.init.orthogonal_(layer.weight, gain=gain)
     nn.init.constant_(layer.bias, 0)
@@ -33,7 +37,7 @@ class Actor(nn.Module):
         self.fc1 = nn.Linear(state_dim, 128)
         self.fc2 = nn.Linear(128, 128)
         self.mu_head = nn.Linear(128, action_dim)
-        self.log_std = nn.Parameter(torch.zeros(action_dim))  # 使用nn.Parameter定义log_std
+        self.log_std = nn.Parameter(torch.ones(action_dim) * np.log(0.3))  # std≈0.3，比std=1温和很多
         #self.log_std = nn.Parameter(torch.ones(action_dim) * -0.9163)
 
 
@@ -190,7 +194,7 @@ class PPOAgent:
             self.critic_losses.append(critic_loss.item())
             self.critic_optimizer.step()
         
-        self.decay_noise(ep)  # 在更新时衰减噪声
+        #self.decay_noise(ep)  # 先关掉噪声衰减，避免探索被过早关死
 
     
     def calculate_grad_norm(self, model):
@@ -363,7 +367,7 @@ for episode in range(max_episodes):
         #obs = state_norm(obs)
 
         obs_raw = obs.copy()
-        obs = obs / 1000
+        obs = obs / OBS_SCALE
         
         err_abs_norm_sum += float(np.mean(np.abs(obs)))
         err_abs_norm_max = max(err_abs_norm_max, float(np.max(np.abs(obs))))
@@ -382,7 +386,7 @@ for episode in range(max_episodes):
         act = action
         for k in range(9):
             action  =  np.append(action,0)
-        gain = np.reshape(np.append(action,0),(13,1))*400
+        gain = np.reshape(np.append(action,0),(13,1))*ACT_SCALE
         next_temp, next_obs = env.step(temp,gain)
         #next_obs_norm = state_norm(next_obs)
         
@@ -398,8 +402,6 @@ for episode in range(max_episodes):
         for j in range(len(next_obs)):
             if abs(next_obs[j][0]) > 1000:
                 done =True
-        if done:
-            break
         
         #此前obs做过分段归一化，目标为0则÷1000，非0则÷goal*100(废弃！)
         #此前obs做过归一化，直接÷1000
@@ -410,14 +412,17 @@ for episode in range(max_episodes):
         
         for index in range(3):
             if step > random_groups[index][0] * 100:
-                BUFFER_next_obs[index] = (BUFFER_next_obs[index] - random_groups[index][1]*100)/1000
+                BUFFER_next_obs[index] = (BUFFER_next_obs[index] - random_groups[index][1]*100)/OBS_SCALE
             if step < random_groups[index][0] * 100:
-                BUFFER_next_obs[index] = (BUFFER_next_obs[index])/1000
+                BUFFER_next_obs[index] = (BUFFER_next_obs[index])/OBS_SCALE
         
         replay_buffer.store(BUFFER_obs, BUFFER_action, log_prob, reward, BUFFER_next_obs, done)
         if replay_buffer.count == buffer:
             agent.update(replay_buffer,episode)
             replay_buffer.count = 0
+
+        if done:
+            break
  
         obs = np.reshape(next_obs, (3,))
         #if k > steps_num * 100:
