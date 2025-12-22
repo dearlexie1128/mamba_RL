@@ -31,6 +31,11 @@ STD_MIN = 0.05
 STD_MAX = 0.3
 
 
+# 固定一组评估用的目标（不参与训练随机化）
+# 你可以按需改这三个通道的 (first_part, second_part)
+random_groups_eval = [(5, 2.0), (5, 2.0), (5, 2.0)]
+
+
 def orthogonal_init(layer, gain=1.0):
     nn.init.orthogonal_(layer.weight, gain=gain)
     nn.init.constant_(layer.bias, 0)
@@ -152,10 +157,8 @@ class PPOAgent:
         with torch.no_grad():
             mu, std = self.actor(obs)
         dist = torch.distributions.Normal(mu, std)
-        if deterministic:
-            action = mu
-        else:
-            action = dist.sample()
+        
+        action = dist.sample()
         action = torch.clamp(action, -1, 1)  # 限制动作在[-1, 1]之间
         #action = torch.clamp(mu, -1, 1)  # 直接使用均值而非采样  
         return action.cpu().numpy().flatten(), dist.log_prob(action).sum(axis=-1).item()
@@ -167,7 +170,7 @@ class PPOAgent:
         with torch.no_grad():
             vs = self.critic(s)
             vs_ = self.critic(s_)
-            deltas = r + self.gamma * (1.0 - done) * vs_ - vs
+            deltas = r + self.gamma * (1.0 - done) * vs_ - vs #如果是done的话终止，没有“下一步的真实回报”
             for delta, d in zip(reversed(deltas.flatten().numpy()), reversed(done.flatten().numpy())):
                 gae = delta + self.gamma * 0.95 * gae * (1.0 - d)
                 adv.insert(0, gae)
@@ -179,7 +182,7 @@ class PPOAgent:
             mu, std = self.actor(s)
             dist = torch.distributions.Normal(mu, std)
             new_log_probs = dist.log_prob(a).sum(dim=-1, keepdim=True)
-            
+            print("new_log_probs.shape =", new_log_probs.shape)
             ratio = torch.exp(new_log_probs - a_logprob)
             surr1 = ratio * adv
             surr2 = torch.clamp(ratio, 1 - self.clip_epsilon, 1 + self.clip_epsilon) * adv
@@ -321,50 +324,25 @@ def plot_training_details(agent, episodes):
 
 
 def compute_reward(k,output,random_groups):  
-    reward = 0
+    err_norm_sum_abs = 0.0
+
     for index in range(3):
         if k < random_groups[index][0] * 100:
-            reward += -abs(output[index][0])
+            err = output[index][0]
         else:
-            reward += -abs(output[index][0] - random_groups[index][1]*100)
-    if reward > -10:
-        reward = reward + 1000
-    return reward/1000
+            err = output[index][0] - random_groups[index][1]*100
 
+        err_norm = err / OBS_SCALE
+        err_norm_sum_abs += abs(err_norm)
 
-def plot_compare(sampled_out, det_out, target, episode):
-    # 两张图放同一个 figure：左边 sampled，右边 deterministic
-    plt.figure(figsize=(12, 4), dpi=300)
+    reward = -err_norm_sum_abs
 
-    # sampled subplot
-    plt.subplot(1, 2, 1)
-    plt.plot(sampled_out[0],label = '$I_{PF0}$',color = '#1f77b4')
-    plt.plot(sampled_out[1],label = '$I_{PF1}$',color = '#ff7f0e')
-    plt.plot(sampled_out[2],label = '$I_{PF2}$',color = '#2ca02c')
-    plt.plot(target[0],label = '$I_{PF0_{Taregt}}$',color = '#1f77b4',alpha = 0.7,linewidth=2,linestyle='--')
-    plt.plot(target[1],label = '$I_{PF1_{Taregt}}$',color = '#ff7f0e',alpha = 0.7,linewidth=2,linestyle='--')
-    plt.plot(target[2],label = '$I_{PF2_{Taregt}}$',color = '#2ca02c',alpha = 0.7,linewidth=2,linestyle='--')
-    plt.xlabel('$Steps$')
-    plt.ylabel('$PF coil current [A]$')
-    plt.title(f'Episode {episode} Output (sampled)')
-    plt.legend(fontsize=7)
+    # bonus 的判断改成基于归一化误差
+    # 例如：sum(|err_norm|) < 0.03  <=>  平均每维 |err_norm| < 0.01
+    if reward > -0.03:
+        reward = reward + 1.0
 
-    # deterministic subplot
-    plt.subplot(1, 2, 2)
-    plt.plot(det_out[0],label = '$I_{PF0}$',color = '#1f77b4')
-    plt.plot(det_out[1],label = '$I_{PF1}$',color = '#ff7f0e')
-    plt.plot(det_out[2],label = '$I_{PF2}$',color = '#2ca02c')
-    plt.plot(target[0],label = '$I_{PF0_{Taregt}}$',color = '#1f77b4',alpha = 0.7,linewidth=2,linestyle='--')
-    plt.plot(target[1],label = '$I_{PF1_{Taregt}}$',color = '#ff7f0e',alpha = 0.7,linewidth=2,linestyle='--')
-    plt.plot(target[2],label = '$I_{PF2_{Taregt}}$',color = '#2ca02c',alpha = 0.7,linewidth=2,linestyle='--')
-    plt.xlabel('$Steps$')
-    plt.ylabel('$PF coil current [A]$')
-    plt.title(f'Episode {episode} Output (deterministic)')
-    plt.legend(fontsize=7)
-
-    plt.tight_layout()
-    plt.savefig(os.path.join(save_dir, f'episode_{episode}_compare.png'))
-    plt.close()
+    return reward
 
 
 # 创建环境实例
@@ -502,61 +480,25 @@ for episode in range(max_episodes):
     if episode % update_freq == 0:
         #print(f'Episode {episode}, Reward: {episode_reward}')
         plot_training_details(agent, episode)   
-
-
-    # ----------------------- 评估/画图：deterministic rollout（不训练、不存buffer） -----------------------
-    temp_eval, obs_eval = env_evaluate.reset()     #temp(171,1) obs(1,12)
-    done_eval = False
-    step_eval = 0
-    plot_output_eval = [[],[],[]]
-    obs_eval = obs_eval[:, :3]
-    obs_eval = np.reshape(obs_eval, (3,))
-
-    while step_eval < 1000:
-
-        step_eval += 1
-
-        obs_eval = obs_eval / OBS_SCALE
-
-        action_eval, _ = agent.select_action(obs_eval, deterministic=True)   # 画图：用mu（无采样）
-
-        for k in range(9):
-            action_eval  =  np.append(action_eval,0)
-        gain_eval = np.reshape(np.append(action_eval,0),(13,1))*ACT_SCALE
-
-        next_temp_eval, next_obs_eval = env_evaluate.step(temp_eval,gain_eval)
-
-        next_obs_eval = next_obs_eval[:3]
-
-        load_eval = next_obs_eval.tolist()
-        for xx in range(len(load_eval)):
-            plot_output_eval[xx].append(next_obs_eval[xx][0])
-
-        for j in range(len(next_obs_eval)):
-            if abs(next_obs_eval[j][0]) > 1000:
-                done_eval = True
-
-        if done_eval:
-            break
-
-        obs_eval = np.reshape(next_obs_eval, (3,))
-
-        for index in range(3):
-            if step_eval > random_groups[index][0] * 100:
-                obs_eval[index] = obs_eval[index] - random_groups[index][1]*100
-
-        temp_eval = next_temp_eval
-    # ----------------------- 评估/画图：deterministic rollout（结束） -----------------------
-
-
     plot_target = [[],[],[]]
     for index in range(3):
         zeros = [0] * random_groups[index][0] * 100
         goal = [random_groups[index][1]*100] * (10 - random_groups[index][0]) * 100
         plot_target[index].extend(zeros+goal)
+    plt.figure(dpi = 300)
+    plt.plot(plot_output[0],label = '$I_{PF0}$',color = '#1f77b4')
+    plt.plot(plot_output[1],label = '$I_{PF1}$',color = '#ff7f0e')
+    plt.plot(plot_output[2],label = '$I_{PF2}$',color = '#2ca02c')
+    plt.plot(plot_target[0],label = '$I_{PF0_{Taregt}}$',color = '#1f77b4',alpha = 0.7,linewidth=3,linestyle='--')
+    plt.plot(plot_target[1],label = '$I_{PF1_{Taregt}}$',color = '#ff7f0e',alpha = 0.7,linewidth=3,linestyle='--')
+    plt.plot(plot_target[2],label = '$I_{PF2_{Taregt}}$',color = '#2ca02c',alpha = 0.7,linewidth=3,linestyle='--')
+    plt.legend()
+    plt.xlabel('$Steps$')
+    plt.ylabel('$PF coil current [A]$')
+    plt.title(f'Episode {episode} Output')
 
-    # 两张图放一张里对比（sampled vs deterministic）
-    plot_compare(plot_output, plot_output_eval, plot_target, episode)
+    plt.savefig(os.path.join(save_dir, f'episode_{episode}_output.png'))
+    plt.close()
     
     if episode == 5000:
         break
