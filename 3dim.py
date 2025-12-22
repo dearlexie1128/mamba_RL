@@ -19,12 +19,16 @@ import os
 os.environ['KMP_DUPLICATE_LIB_OK']='True'
 
 
-save_dir = r'./PPO_FIGS2'
+save_dir = r'./PPO_FIGS3'
 os.makedirs(save_dir, exist_ok=True)
 
 
 ACT_SCALE = 200   # 原来是 400，先降下来避免100% done
 OBS_SCALE = 1000  # 先不动，你的 log 显示这个尺度是合理的
+
+
+STD_MIN = 0.05
+STD_MAX = 0.3
 
 
 def orthogonal_init(layer, gain=1.0):
@@ -49,7 +53,11 @@ class Actor(nn.Module):
         x = torch.tanh(self.fc1(x))
         x = torch.tanh(self.fc2(x))
         mu = torch.tanh(self.mu_head(x))  # 输出均值在[-1, 1]之间
-        std = torch.exp(self.log_std)
+
+        # 限制 std，避免 std 爆炸导致动作被 clamp 到 ±1，从而 sat_frac 越来越大
+        log_std = torch.clamp(self.log_std, min=np.log(STD_MIN), max=np.log(STD_MAX))
+        std = torch.exp(log_std)
+
         return mu, std
  
     def get_dist(self, s):
@@ -123,7 +131,9 @@ class PPOAgent:
         self.K_epochs = 10
         self.clip_epsilon = clip_epsilon
         self.epsilon = clip_epsilon
-        self.entropy_coef = 0.05
+
+        # 先关掉熵项，防止 std 被不断推大（你之前 std_mean 同步上升就是这里的典型结果）
+        self.entropy_coef = 0.0
         
         # 用于存储梯度和损失信息
         self.actor_losses = []
@@ -141,7 +151,6 @@ class PPOAgent:
         obs = torch.FloatTensor(obs).unsqueeze(0)
         with torch.no_grad():
             mu, std = self.actor(obs)
-            print("mu_abs_mean", mu.abs().mean().item())
         dist = torch.distributions.Normal(mu, std)
         if deterministic:
             action = mu
@@ -186,6 +195,10 @@ class PPOAgent:
             self.actor_grad_norms.append(actor_grad_norm)
             self.actor_losses.append(actor_loss.mean().item())
             self.actor_optimizer.step()
+
+            # 再保险一次：把参数本身 clamp 回去（防止参数漂移）
+            with torch.no_grad():
+                self.actor.log_std.clamp_(min=np.log(STD_MIN), max=np.log(STD_MAX))
     
             # Critic损失
             critic_loss = F.mse_loss(v_target, self.critic(s)).mean()
@@ -319,6 +332,41 @@ def compute_reward(k,output,random_groups):
     return reward/1000
 
 
+def plot_compare(sampled_out, det_out, target, episode):
+    # 两张图放同一个 figure：左边 sampled，右边 deterministic
+    plt.figure(figsize=(12, 4), dpi=300)
+
+    # sampled subplot
+    plt.subplot(1, 2, 1)
+    plt.plot(sampled_out[0],label = '$I_{PF0}$',color = '#1f77b4')
+    plt.plot(sampled_out[1],label = '$I_{PF1}$',color = '#ff7f0e')
+    plt.plot(sampled_out[2],label = '$I_{PF2}$',color = '#2ca02c')
+    plt.plot(target[0],label = '$I_{PF0_{Taregt}}$',color = '#1f77b4',alpha = 0.7,linewidth=2,linestyle='--')
+    plt.plot(target[1],label = '$I_{PF1_{Taregt}}$',color = '#ff7f0e',alpha = 0.7,linewidth=2,linestyle='--')
+    plt.plot(target[2],label = '$I_{PF2_{Taregt}}$',color = '#2ca02c',alpha = 0.7,linewidth=2,linestyle='--')
+    plt.xlabel('$Steps$')
+    plt.ylabel('$PF coil current [A]$')
+    plt.title(f'Episode {episode} Output (sampled)')
+    plt.legend(fontsize=7)
+
+    # deterministic subplot
+    plt.subplot(1, 2, 2)
+    plt.plot(det_out[0],label = '$I_{PF0}$',color = '#1f77b4')
+    plt.plot(det_out[1],label = '$I_{PF1}$',color = '#ff7f0e')
+    plt.plot(det_out[2],label = '$I_{PF2}$',color = '#2ca02c')
+    plt.plot(target[0],label = '$I_{PF0_{Taregt}}$',color = '#1f77b4',alpha = 0.7,linewidth=2,linestyle='--')
+    plt.plot(target[1],label = '$I_{PF1_{Taregt}}$',color = '#ff7f0e',alpha = 0.7,linewidth=2,linestyle='--')
+    plt.plot(target[2],label = '$I_{PF2_{Taregt}}$',color = '#2ca02c',alpha = 0.7,linewidth=2,linestyle='--')
+    plt.xlabel('$Steps$')
+    plt.ylabel('$PF coil current [A]$')
+    plt.title(f'Episode {episode} Output (deterministic)')
+    plt.legend(fontsize=7)
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(save_dir, f'episode_{episode}_compare.png'))
+    plt.close()
+
+
 # 创建环境实例
 env = ABCDContinuousEnv()
 env_evaluate = ABCDContinuousEnv()
@@ -370,7 +418,6 @@ for episode in range(max_episodes):
         step += 1
         #obs = state_norm(obs)
 
-        obs_raw = obs.copy()
         obs = obs / OBS_SCALE
         
         err_abs_norm_sum += float(np.mean(np.abs(obs)))
@@ -446,7 +493,9 @@ for episode in range(max_episodes):
     mean_abs_err_norm = err_abs_norm_sum / max(1, sat_count)
     sat_frac = sat_sum / max(1, sat_count)
     with torch.no_grad():
-        std_mean = float(torch.exp(agent.actor.log_std).mean().item())
+        # 用 clamp 后的范围打印，保证和实际 forward 一致
+        log_std_now = torch.clamp(agent.actor.log_std, min=np.log(STD_MIN), max=np.log(STD_MAX))
+        std_mean = float(torch.exp(log_std_now).mean().item())
 
     if episode % 1 == 0:
         print(f'Episode {episode}, {step},Reward: {episode_reward}, mean_abs_err_norm={mean_abs_err_norm:.3f}, max_abs_err_norm={err_abs_norm_max:.3f}, sat_frac={sat_frac:.3f}, std_mean={std_mean:.3f}, done_rate(100)={done_rate:.2f}')
@@ -471,7 +520,6 @@ for episode in range(max_episodes):
 
         action_eval, _ = agent.select_action(obs_eval, deterministic=True)   # 画图：用mu（无采样）
 
-        act_eval = action_eval
         for k in range(9):
             action_eval  =  np.append(action_eval,0)
         gain_eval = np.reshape(np.append(action_eval,0),(13,1))*ACT_SCALE
@@ -507,20 +555,8 @@ for episode in range(max_episodes):
         goal = [random_groups[index][1]*100] * (10 - random_groups[index][0]) * 100
         plot_target[index].extend(zeros+goal)
 
-    plt.figure(dpi = 300)
-    plt.plot(plot_output_eval[0],label = '$I_{PF0}$',color = '#1f77b4')
-    plt.plot(plot_output_eval[1],label = '$I_{PF1}$',color = '#ff7f0e')
-    plt.plot(plot_output_eval[2],label = '$I_{PF2}$',color = '#2ca02c')
-    plt.plot(plot_target[0],label = '$I_{PF0_{Taregt}}$',color = '#1f77b4',alpha = 0.7,linewidth=3,linestyle='--')
-    plt.plot(plot_target[1],label = '$I_{PF1_{Taregt}}$',color = '#ff7f0e',alpha = 0.7,linewidth=3,linestyle='--')
-    plt.plot(plot_target[2],label = '$I_{PF2_{Taregt}}$',color = '#2ca02c',alpha = 0.7,linewidth=3,linestyle='--')
-    plt.legend()
-    plt.xlabel('$Steps$')
-    plt.ylabel('$PF coil current [A]$')
-    plt.title(f'Episode {episode} Output (deterministic plot)')
-
-    plt.savefig(os.path.join(save_dir, f'episode_{episode}_output.png'))
-    plt.close()
+    # 两张图放一张里对比（sampled vs deterministic）
+    plot_compare(plot_output, plot_output_eval, plot_target, episode)
     
     if episode == 5000:
         break
