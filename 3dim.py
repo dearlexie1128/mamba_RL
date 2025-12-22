@@ -376,7 +376,7 @@ for episode in range(max_episodes):
         err_abs_norm_sum += float(np.mean(np.abs(obs)))
         err_abs_norm_max = max(err_abs_norm_max, float(np.max(np.abs(obs))))
         
-        action, log_prob = agent.select_action(obs, deterministic=True)
+        action, log_prob = agent.select_action(obs)   # 训练：仍然采样（deterministic=False）
 
         sat_sum += float(np.mean(np.abs(action) > 0.95))
         sat_count += 1
@@ -453,23 +453,71 @@ for episode in range(max_episodes):
     if episode % update_freq == 0:
         #print(f'Episode {episode}, Reward: {episode_reward}')
         plot_training_details(agent, episode)   
-        
+
+
+    # ----------------------- 评估/画图：deterministic rollout（不训练、不存buffer） -----------------------
+    temp_eval, obs_eval = env_evaluate.reset()     #temp(171,1) obs(1,12)
+    done_eval = False
+    step_eval = 0
+    plot_output_eval = [[],[],[]]
+    obs_eval = obs_eval[:, :3]
+    obs_eval = np.reshape(obs_eval, (3,))
+
+    while step_eval < 1000:
+
+        step_eval += 1
+
+        obs_eval = obs_eval / OBS_SCALE
+
+        action_eval, _ = agent.select_action(obs_eval, deterministic=True)   # 画图：用mu（无采样）
+
+        act_eval = action_eval
+        for k in range(9):
+            action_eval  =  np.append(action_eval,0)
+        gain_eval = np.reshape(np.append(action_eval,0),(13,1))*ACT_SCALE
+
+        next_temp_eval, next_obs_eval = env_evaluate.step(temp_eval,gain_eval)
+
+        next_obs_eval = next_obs_eval[:3]
+
+        load_eval = next_obs_eval.tolist()
+        for xx in range(len(load_eval)):
+            plot_output_eval[xx].append(next_obs_eval[xx][0])
+
+        for j in range(len(next_obs_eval)):
+            if abs(next_obs_eval[j][0]) > 1000:
+                done_eval = True
+
+        if done_eval:
+            break
+
+        obs_eval = np.reshape(next_obs_eval, (3,))
+
+        for index in range(3):
+            if step_eval > random_groups[index][0] * 100:
+                obs_eval[index] = obs_eval[index] - random_groups[index][1]*100
+
+        temp_eval = next_temp_eval
+    # ----------------------- 评估/画图：deterministic rollout（结束） -----------------------
+
+
     plot_target = [[],[],[]]
     for index in range(3):
         zeros = [0] * random_groups[index][0] * 100
         goal = [random_groups[index][1]*100] * (10 - random_groups[index][0]) * 100
         plot_target[index].extend(zeros+goal)
+
     plt.figure(dpi = 300)
-    plt.plot(plot_output[0],label = '$I_{PF0}$',color = '#1f77b4')
-    plt.plot(plot_output[1],label = '$I_{PF1}$',color = '#ff7f0e')
-    plt.plot(plot_output[2],label = '$I_{PF2}$',color = '#2ca02c')
+    plt.plot(plot_output_eval[0],label = '$I_{PF0}$',color = '#1f77b4')
+    plt.plot(plot_output_eval[1],label = '$I_{PF1}$',color = '#ff7f0e')
+    plt.plot(plot_output_eval[2],label = '$I_{PF2}$',color = '#2ca02c')
     plt.plot(plot_target[0],label = '$I_{PF0_{Taregt}}$',color = '#1f77b4',alpha = 0.7,linewidth=3,linestyle='--')
     plt.plot(plot_target[1],label = '$I_{PF1_{Taregt}}$',color = '#ff7f0e',alpha = 0.7,linewidth=3,linestyle='--')
     plt.plot(plot_target[2],label = '$I_{PF2_{Taregt}}$',color = '#2ca02c',alpha = 0.7,linewidth=3,linestyle='--')
     plt.legend()
     plt.xlabel('$Steps$')
     plt.ylabel('$PF coil current [A]$')
-    plt.title(f'Episode {episode} Output')
+    plt.title(f'Episode {episode} Output (deterministic plot)')
 
     plt.savefig(os.path.join(save_dir, f'episode_{episode}_output.png'))
     plt.close()
