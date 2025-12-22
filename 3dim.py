@@ -19,7 +19,7 @@ import os
 os.environ['KMP_DUPLICATE_LIB_OK']='True'
 
 
-save_dir = r'./PPO_FIGS'
+save_dir = r'./PPO_FIGS2'
 os.makedirs(save_dir, exist_ok=True)
 
 
@@ -137,12 +137,16 @@ class PPOAgent:
         with torch.no_grad():
             self.actor.log_std *= decay_rate
 
-    def select_action(self, obs):
+    def select_action(self, obs, deterministic=False):
         obs = torch.FloatTensor(obs).unsqueeze(0)
         with torch.no_grad():
             mu, std = self.actor(obs)
+            print("mu_abs_mean", mu.abs().mean().item())
         dist = torch.distributions.Normal(mu, std)
-        action = dist.sample()
+        if deterministic:
+            action = mu
+        else:
+            action = dist.sample()
         action = torch.clamp(action, -1, 1)  # 限制动作在[-1, 1]之间
         #action = torch.clamp(mu, -1, 1)  # 直接使用均值而非采样  
         return action.cpu().numpy().flatten(), dist.log_prob(action).sum(axis=-1).item()
@@ -372,7 +376,7 @@ for episode in range(max_episodes):
         err_abs_norm_sum += float(np.mean(np.abs(obs)))
         err_abs_norm_max = max(err_abs_norm_max, float(np.max(np.abs(obs))))
         
-        action, log_prob = agent.select_action(obs)
+        action, log_prob = agent.select_action(obs, deterministic=True)
 
         sat_sum += float(np.mean(np.abs(action) > 0.95))
         sat_count += 1
